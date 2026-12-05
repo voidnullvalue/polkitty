@@ -18,7 +18,7 @@ python3 ./polkitty.py run --job repair-speaker-20261117 void@192.168.88.236 -- s
 python3 ./polkitty.py close --job repair-speaker-20261117 void@192.168.88.236
 ```
 
-SSH and remote sudo are separate authentication layers, so the initial call may prompt once for SSH and once for sudo. Do not restart closed/expired sessions silently if reauthentication is unexpected. The default idle timeout is 1800 seconds *between completed commands*, not during a running command. Remote commands do not get a TTY or stdin. `run` preserves each command's exit status but does not preserve child-process shell state like `cd`.
+SSH and remote sudo are separate authentication layers, so the initial call may queue one request for SSH and one for sudo. The bundled helper sends a passive notification and waits for the user to explicitly open the dialog. Do not invoke `gtk-askpass.py --authenticate` yourself, manipulate the queue, or simulate approval; the user controls that action. Each request expires after 120 seconds, and the user may use a configured shortcut to authenticate. Allow enough command timeout for both requests; do not retry cancelled authentication automatically. Do not restart closed/expired sessions silently if reauthentication is unexpected. The default idle timeout is 1800 seconds *between completed commands*, not during a running command. Remote commands do not get a TTY or stdin. `run` preserves each command's exit status but does not preserve child-process shell state like `cd`.
 
 ## Security
 

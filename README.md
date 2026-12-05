@@ -23,17 +23,38 @@ python3 polkitty.py sudo user@example.com -- id
 python3 polkitty.py session --idle-timeout 300 user@example.com
 ```
 
+## Non-interrupting authentication
+
+The bundled helper now queues each SSH or sudo password request without creating a window. A desktop notification offers **Authenticate** when the notification daemon supports actions. Otherwise use the keyboard shortcut or CLI below. Dismissing a notification does not approve or cancel the request.
+
+```bash
+# Bind this command to a global shortcut such as Super+Shift+A in your window manager
+/path/to/polkitty/gtk-askpass.py --authenticate
+
+# List pending requests (ID, host/job context, prompt; no passwords)
+/path/to/polkitty/gtk-askpass.py --pending
+
+# Select a particular request instead of the oldest one
+/path/to/polkitty/gtk-askpass.py --authenticate REQUEST_ID
+```
+
+Only deliberate approval creates the GTK password dialog. A second dialog cannot open while another is active; approve the remaining request again after the first closes. Each request expires after 120 seconds, including time spent entering the password. Cancel in the dialog or allow the request to expire to fail authentication. Requests that lose their parent process are cancelled. The queue uses private user-owned metadata and local Unix sockets; approval messages contain no credentials. Passwords still flow directly from the askpass helper to SSH/sudo through the original stdout pipe.
+
+**Desktop requirements:** Python 3, GTK 3/PyGObject, and a graphical session. Install `notify-send` (normally the libnotify package) and run a notification daemon for passive alerts; the keyboard shortcut works without notifications. Configure the shortcut in your window manager; polkitty does not register it automatically. On Void Linux, package names are typically `python3-gobject`, `gtk+3`, and `libnotify`.
+
+An explicitly configured `POLKITTY_ASKPASS` remains supported, but external helpers may steal focus and do not participate in this queue. Unset the override to use the bundled default. Existing authenticated job sessions retain their original manager until closed.
+
 ## Persistent sudo sessions
 
 `run` starts a local, detached manager for each unique host/job pair. Its Unix-domain socket lives in a private user-owned directory (mode 0700), and requests require the same local user ID. The manager opens **one SSH connection**, validates sudo policy within that connection, asks for the remote sudo password only if needed, then keeps one authenticated remote `sh` alive. Separate `run` invocations with the same job ID and host reuse it; each command runs in a child shell with `/dev/null` stdin and an individually reported exit status.
 
 The daemon exits on `close` or after an idle timeout (default 1800 seconds) **between completed commands**. A running command is not interrupted by this timeout. Closing the job closes the privileged shell. Give independent tasks different job IDs, always close when done, and never treat a session as a general-purpose permanently privileged daemon.
 
-**Limits:** SSH authentication and sudo authentication are distinct, so the first call may show up to two dialogs. Remote commands cannot interact with a TTY or read stdin. Each command runs in its own child shell, so `cd` and exported variables don't persist across commands. A lost local daemon, expired job, system restart, changed SSH credentials, or broken connection may require reauthentication; no persistent credentials are stored.
+**Limits:** SSH authentication and sudo authentication are distinct, so the first call may queue separate SSH and sudo authentication requests. Remote commands cannot interact with a TTY or read stdin. Each command runs in its own child shell, so `cd` and exported variables don't persist across commands. A lost local daemon, expired job, system restart, changed SSH credentials, or broken connection may require reauthentication; no persistent credentials are stored.
 
 ## Security
 
-Strict SSH host-key checking is mandatory; unknown and changed host keys are rejected. Verify fingerprints out of band before establishing trust. The graphical askpass helper is selected from `POLKITTY_ASKPASS`, a supported system askpass, or bundled `gtk-askpass.py` (requires GTK 3/PyGObject), and needs `DISPLAY` or `WAYLAND_DISPLAY`. The sudo secret flows from the helper to the SSH process through an anonymous pipe, using Linux `splice`; Python does not read the credential bytes.
+Strict SSH host-key checking is mandatory; unknown and changed host keys are rejected. Verify fingerprints out of band before establishing trust. The graphical askpass helper is selected from an explicit `POLKITTY_ASKPASS` override or bundled `gtk-askpass.py` (requires GTK 3/PyGObject), and needs `DISPLAY` or `WAYLAND_DISPLAY`. The sudo secret flows from the helper to the SSH process through an anonymous pipe, using Linux `splice`; Python does not read the credential bytes.
 
 The remote host must permit non-TTY sudo (no `requiretty`). Commands and hostnames are visible in process arguments, and command output is visible to the invoking agent. Do not output secrets. The socket is local and only intended for the same authenticated Unix user; local processes running as that user can operate the privileged shell until it is closed. This is why job scoping, idle timeout, and explicit close are essential.
 

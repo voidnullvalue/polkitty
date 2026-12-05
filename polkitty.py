@@ -23,8 +23,6 @@ import time
 
 
 ASKPASS_CANDIDATES = (
-    "/usr/lib/ssh/ssh-askpass",
-    "/usr/bin/ssh-askpass",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "gtk-askpass.py"),
 )
 
@@ -118,7 +116,7 @@ def relay_session(ssh_process, idle_timeout):
             ssh_process.stdin.close()
 
 
-def wait_for_session_ready(ssh_process, marker, timeout=120):
+def wait_for_session_ready(ssh_process, marker, timeout=300):
     """Do not forward commands until sudo has authenticated and started sh."""
     deadline = time.monotonic() + timeout
     line = bytearray()
@@ -202,6 +200,9 @@ def run(args):
     env = os.environ.copy()
     env["SSH_ASKPASS"] = helper
     env["SSH_ASKPASS_REQUIRE"] = "force"
+    env["POLKITTY_ASKPASS_REQUEST"] = "1"
+    env["POLKITTY_AUTH_HOST"] = args.host
+    env.pop("POLKITTY_AUTH_JOB", None)
     env.pop("SSH_ASKPASS_PROMPT", None)
     if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
         raise ValueError("A graphical session is required for the password prompt")
@@ -318,7 +319,9 @@ def job_bootstrap(ssh, helper, host, env):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=None, env=env)
     pending = bytearray()
-    deadline = time.monotonic() + 120
+    # SSH and sudo can each require deliberate approval. Do not charge
+    # the sudo approval window against the earlier SSH handshake.
+    deadline = time.monotonic() + 300
 
     def line():
         while True:
@@ -355,11 +358,13 @@ def job_bootstrap(ssh, helper, host, env):
 
     try:
         expect(connect)
+        deadline = time.monotonic() + 30
         response = expect(password, no_pass)
         if response == password.encode():
             with sudo_password_pipe(helper, host, env) as password_pipe:
                 while os.splice(password_pipe.fileno(), proc.stdin.fileno(), 4096):
                     pass
+        deadline = time.monotonic() + 30
         expect(ready)
         return proc, pending
     except (OSError, ValueError):
@@ -482,6 +487,9 @@ def job_server(args):
                             env = os.environ.copy()
                             env["SSH_ASKPASS"] = helper
                             env["SSH_ASKPASS_REQUIRE"] = "force"
+                            env["POLKITTY_ASKPASS_REQUEST"] = "1"
+                            env["POLKITTY_AUTH_HOST"] = args.host
+                            env["POLKITTY_AUTH_JOB"] = args.job
                             env.pop("SSH_ASKPASS_PROMPT", None)
                             if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
                                 raise ValueError("A graphical session is required")
