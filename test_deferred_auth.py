@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("askpass", Path(__file__).with_name("gtk-askpass.py"))
 askpass = importlib.util.module_from_spec(spec)
@@ -70,6 +70,37 @@ class DeferredAuthTests(unittest.TestCase):
         askpass.approve(self.directory, items[1]["id"])
         b.join(1)
         os.close(second[0])
+
+    def test_dismissed_notice_reappears_until_approval(self):
+        first, second = Mock(), Mock()
+        first.poll.return_value = "closed"
+        second.poll.return_value = None
+        self.notifications.stop()
+        with patch.object(askpass, "NOTICE_RETRY", 0.01), \
+                patch.object(askpass, "notify", side_effect=[first, second]) as notify:
+            thread, result = self.request("host A", timeout=3)
+            self.wait_pending(1)
+            deadline = time.monotonic() + 1
+            while notify.call_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(notify.call_count, 2)
+            first.close.assert_called_once()
+            self.assertTrue(thread.is_alive())
+            askpass.approve(self.directory)
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            os.close(result[0])
+            second.close.assert_called_once()
+
+    def test_unlimited_request_has_no_expiration(self):
+        thread, result = self.request("host A", timeout=float("inf"))
+        items = self.wait_pending(1)
+        self.assertIsNone(items[0]["expires"])
+        self.assertTrue(thread.is_alive())
+        askpass.approve(self.directory, items[0]["id"])
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        os.close(result[0])
 
     def test_expiration_cancels_and_removes_request(self):
         thread, result = self.request("expire", timeout=0.3)
