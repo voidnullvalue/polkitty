@@ -7,15 +7,14 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import socket
 import stat
-import subprocess
 import sys
 import tempfile
 import time
 
-AUTH_TIMEOUT = 120
+AUTH_TIMEOUT = 0  # Wait until the request is resolved or its parent exits.
+NOTICE_RETRY = 1.0
 
 
 def queue_dir():
@@ -35,7 +34,7 @@ def pending(directory):
             item = json.loads(metadata.read_text())
             if item["id"] != metadata.stem[2:] or not metadata.with_suffix(".sock").is_socket():
                 continue
-            if item["expires"] > time.time():
+            if item["expires"] is None or item["expires"] > time.time():
                 requests.append(item)
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -57,33 +56,79 @@ def approve(directory, request_id=None):
         raise ValueError("Another authentication dialog is open; try again when it closes")
 
 
-def notify(prompt, with_action=True):
-    executable = shutil.which("notify-send")
-    if not executable:
-        return None
-    arguments = [executable, "--app-name=Polkitty", "--expire-time=10000"]
-    if with_action:
-        arguments += ["--wait", "--action=authenticate=Authenticate"]
-    body = html.escape(prompt) + "\nUse Authenticate, or run gtk-askpass.py --authenticate."
-    try:
-        return subprocess.Popen(arguments + ["--", "Authentication pending", body],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL)
-    except OSError:
-        return None
+class Notification:
+    """Own the notification ID and receive actions/close events via D-Bus."""
 
-
-def stop_notification(process):
-    if process is None:
-        return
-    if process.poll() is None:
-        process.terminate()
+    def __init__(self, prompt):
+        import gi
+        from gi.repository import Gio, GLib
+        self.GLib = GLib
+        self.proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
+            None, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", None)
+        self.id = None
+        self.event = None
+        self.handler = self.proxy.connect("g-signal", self.on_signal)
         try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-    process.stdout.close()
+            caps = self.proxy.call_sync("GetCapabilities", None, Gio.DBusCallFlags.NONE,
+                                        2000, None).unpack()[0]
+            actions = ["authenticate", "Authenticate"] if "actions" in caps else []
+            hints = {"urgency": GLib.Variant("y", 2),
+                     "resident": GLib.Variant("b", True),
+                     "transient": GLib.Variant("b", False)}
+            body = html.escape(prompt) + "\nUse Authenticate, or run gtk-askpass.py --authenticate."
+            self.id = self.proxy.call_sync(
+                "Notify", GLib.Variant("(susssasa{sv}i)",
+                    ("Polkitty", 0, "dialog-password", "Authentication pending",
+                     body, actions, hints, 0)),
+                Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        except BaseException:
+            self.proxy.disconnect(self.handler)
+            raise
+
+    def on_signal(self, proxy, sender, name, parameters):
+        values = parameters.unpack()
+        if self.id is None or not values or values[0] != self.id:
+            return
+        if name == "ActionInvoked" and values[1] == "authenticate":
+            self.event = "authenticate"
+        elif name == "NotificationClosed" and self.event is None:
+            self.event = "closed"
+
+    def poll(self):
+        context = self.GLib.MainContext.default()
+        for _ in range(32):
+            if not context.iteration(False):
+                break
+        return self.event
+
+    def close(self):
+        from gi.repository import Gio, GLib
+        self.proxy.disconnect(self.handler)
+        try:
+            self.proxy.call_sync("CloseNotification", GLib.Variant("(u)", (self.id,)),
+                                 Gio.DBusCallFlags.NONE, 1000, None)
+        except GLib.Error:
+            pass
+
+
+def notify(prompt):
+    try:
+        return Notification(prompt)
+    except (ImportError, OSError, RuntimeError):
+        return None
+    except Exception as error:
+        # A notification daemon is optional; the keyboard shortcut still works.
+        from gi.repository import GLib
+        if isinstance(error, GLib.Error):
+            return None
+        raise
+
+
+def stop_notification(notice):
+    if notice is not None:
+        notice.close()
 
 
 def try_dialog_lock(directory):
@@ -103,7 +148,8 @@ def wait_for_approval(directory, prompt, deadline, parent):
     request_id = secrets.token_hex(12)
     base = directory / ("a-" + request_id)
     socket_path, metadata = base.with_suffix(".sock"), base.with_suffix(".json")
-    process = None
+    notice = None
+    next_notice = 0.0
     lock = None
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         try:
@@ -114,30 +160,26 @@ def wait_for_approval(directory, prompt, deadline, parent):
             now = time.time()
             with metadata.open("x") as file:
                 json.dump({"id": request_id, "prompt": prompt, "created": now,
-                           "expires": now + max(0, deadline - time.monotonic())}, file)
-            process = notify(prompt)
+                           "expires": None if deadline == float("inf") else
+                           now + max(0, deadline - time.monotonic())}, file)
             while time.monotonic() < deadline and os.getppid() == parent:
-                if process is not None and process.poll() is not None:
-                    action = process.stdout.read().strip()
-                    code = process.returncode
-                    stop_notification(process)
-                    process = None
-                    if code == 0 and action == b"authenticate":
-                        lock = try_dialog_lock(directory)
-                        if lock is not None:
-                            return lock
-                        # Do not open a second dialog later without another approval.
-                        process = notify(prompt, with_action=False)
-                    elif code != 0:
-                        # Older notify-send versions may not support actions.
-                        process = notify(prompt, with_action=False)
-                        if process is not None:
-                            try:
-                                process.wait(timeout=1)
-                            except subprocess.TimeoutExpired:
-                                pass
-                            stop_notification(process)
-                            process = None
+                if notice is None and time.monotonic() >= next_notice:
+                    notice = notify(prompt)
+                    next_notice = time.monotonic() + NOTICE_RETRY
+                if notice is not None:
+                    event = notice.poll()
+                    if event is not None:
+                        stop_notification(notice)
+                        notice = None
+                        next_notice = time.monotonic() + NOTICE_RETRY
+                        if event == "authenticate":
+                            if time.monotonic() >= deadline or os.getppid() != parent:
+                                return None
+                            lock = try_dialog_lock(directory)
+                            if lock is not None:
+                                return lock
+                        # Dismissal or a busy dialog must not lose the pending notice.
+                        # A later dialog still requires another explicit approval.
                 try:
                     connection, _ = server.accept()
                 except socket.timeout:
@@ -160,7 +202,7 @@ def wait_for_approval(directory, prompt, deadline, parent):
                         return lock
             return None
         finally:
-            stop_notification(process)
+            stop_notification(notice)
             socket_path.unlink(missing_ok=True)
             metadata.unlink(missing_ok=True)
 
@@ -221,7 +263,10 @@ def main():
     context = [os.environ.get("POLKITTY_AUTH_HOST"), os.environ.get("POLKITTY_AUTH_JOB")]
     prompt = "\n".join([text for text in context if text] + [prompt])[:2048]
     prompt = "".join(char if char.isprintable() or char == "\n" else " " for char in prompt)
-    deadline = time.monotonic() + AUTH_TIMEOUT
+    timeout = float(os.environ.get("POLKITTY_AUTH_TIMEOUT", AUTH_TIMEOUT))
+    if not 0 <= timeout < float("inf"):
+        raise ValueError("POLKITTY_AUTH_TIMEOUT must be finite and non-negative")
+    deadline = time.monotonic() + timeout if timeout else float("inf")
     parent = os.getppid()
     if parent == 1:
         return 1
