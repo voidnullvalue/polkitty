@@ -51,6 +51,7 @@ def ssh_command(ssh, host, command):
     return [
         ssh, "-T", "-o", "StrictHostKeyChecking=yes",
         "-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1",
+        "-o", "ConnectTimeout=30",
         "--", host, command,
     ]
 
@@ -67,16 +68,34 @@ def sudo_preflight(ssh, host, env):
     return result.returncode == 0
 
 
-def sudo_password_pipe(helper, host, env):
+def sudo_password_pipe(helper, host, env, cancelled=lambda: False):
     """Run askpass without reading its output in Python."""
     prompt = f"Remote sudo password for {host}"
     askpass = subprocess.Popen(
         [helper, prompt], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env=env,
     )
-    if askpass.wait() != 0:
+    try:
+        while askpass.poll() is None:
+            if cancelled():
+                raise ValueError("Authentication requester disconnected")
+            try:
+                askpass.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+        if askpass.returncode != 0:
+            raise ValueError("Sudo password dialog was cancelled or failed")
+    except BaseException:
+        # Let the helper unwind its notification and socket on termination.
+        if askpass.poll() is None:
+            askpass.terminate()
+            try:
+                askpass.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                askpass.kill()
+                askpass.wait()
         askpass.stdout.close()
-        raise ValueError("Sudo password dialog was cancelled or failed")
+        raise
     return askpass.stdout
 
 
@@ -299,7 +318,7 @@ def job_connect(path):
         raise
 
 
-def job_bootstrap(ssh, helper, host, env):
+def job_bootstrap(ssh, helper, host, env, cancelled=lambda: False):
     """One SSH connection for connectivity check and sudo authentication."""
     nonce = os.urandom(16).hex()
     connect, no_pass, password, ready = [
@@ -321,10 +340,12 @@ def job_bootstrap(ssh, helper, host, env):
     pending = bytearray()
     # SSH and sudo can each require deliberate approval. Do not charge
     # the sudo approval window against the earlier SSH handshake.
-    deadline = time.monotonic() + 300
+    deadline = float('inf')
 
     def line():
         while True:
+            if cancelled():
+                raise ValueError("Authentication requester disconnected")
             pos = pending.find(b"\n")
             if pos >= 0:
                 result = bytes(pending[:pos]).rstrip(b"\r")
@@ -361,7 +382,7 @@ def job_bootstrap(ssh, helper, host, env):
         deadline = time.monotonic() + 30
         response = expect(password, no_pass)
         if response == password.encode():
-            with sudo_password_pipe(helper, host, env) as password_pipe:
+            with sudo_password_pipe(helper, host, env, cancelled) as password_pipe:
                 while os.splice(password_pipe.fileno(), proc.stdin.fileno(), 4096):
                     pass
         deadline = time.monotonic() + 30
@@ -493,7 +514,14 @@ def job_server(args):
                             env.pop("SSH_ASKPASS_PROMPT", None)
                             if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
                                 raise ValueError("A graphical session is required")
-                            proc, pending = job_bootstrap(ssh, helper, args.host, env)
+                            # Do not leave a detached job waiting for approval
+                            # after the original invoking client has gone away.
+                            watcher = select.poll()
+                            watcher.register(connection, select.POLLHUP | select.POLLERR |
+                                             getattr(select, "POLLRDHUP", 0))
+                            def cancelled():
+                                return bool(watcher.poll(0))
+                            proc, pending = job_bootstrap(ssh, helper, args.host, env, cancelled)
                         def output(data):
                             if not data:
                                 return

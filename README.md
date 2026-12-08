@@ -25,7 +25,7 @@ python3 polkitty.py session --idle-timeout 300 user@example.com
 
 ## Non-interrupting authentication
 
-The bundled helper now queues each SSH or sudo password request without creating a window. A desktop notification offers **Authenticate** when the notification daemon supports actions. Otherwise use the keyboard shortcut or CLI below. Dismissing a notification does not approve or cancel the request.
+The bundled helper now queues each SSH or sudo password request without creating a window. A desktop notification offers **Authenticate** when the notification daemon supports actions. Otherwise use the keyboard shortcut or CLI below. The notice requests critical urgency, resident display, and no expiration via the desktop notification D-Bus API. If the daemon dismisses or expires it, Polkitty restores it after a short delay. Dismissing the notice never approves or cancels the request. Desktop notification daemons retain ultimate control over rendering.
 
 ```bash
 # Bind this command to a global shortcut such as Super+Shift+A in your window manager
@@ -38,9 +38,9 @@ The bundled helper now queues each SSH or sudo password request without creating
 /path/to/polkitty/gtk-askpass.py --authenticate REQUEST_ID
 ```
 
-Only deliberate approval creates the GTK password dialog. A second dialog cannot open while another is active; approve the remaining request again after the first closes. Each request expires after 120 seconds, including time spent entering the password. Cancel in the dialog or allow the request to expire to fail authentication. Requests that lose their parent process are cancelled. The queue uses private user-owned metadata and local Unix sockets; approval messages contain no credentials. Passwords still flow directly from the askpass helper to SSH/sudo through the original stdout pipe.
+Only deliberate approval creates the GTK password dialog. A second dialog cannot open while another is active; approve the remaining request again after the first closes. Authentication has no default time limit. Set `POLKITTY_AUTH_TIMEOUT` to a positive number of seconds to opt into a deadline (including time entering the password); `0` means unlimited. Cancel in the password dialog to reject authentication. Requests that lose their parent process or original job client are cancelled. The queue uses private user-owned metadata and local Unix sockets; approval messages contain no credentials. Passwords still flow directly from the askpass helper to SSH/sudo through the original stdout pipe.
 
-**Desktop requirements:** Python 3, GTK 3/PyGObject, and a graphical session. Install `notify-send` (normally the libnotify package) and run a notification daemon for passive alerts; the keyboard shortcut works without notifications. Configure the shortcut in your window manager; polkitty does not register it automatically. On Void Linux, package names are typically `python3-gobject`, `gtk+3`, and `libnotify`.
+**Desktop requirements:** Python 3, GTK 3/PyGObject, and a graphical session. Run a freedesktop-compatible notification daemon for passive D-Bus alerts; the keyboard shortcut works without notifications. Configure the shortcut in your window manager; polkitty does not register it automatically. On Void Linux, package names are typically `python3-gobject`, and `gtk+3`.
 
 An explicitly configured `POLKITTY_ASKPASS` remains supported, but external helpers may steal focus and do not participate in this queue. Unset the override to use the bundled default. Existing authenticated job sessions retain their original manager until closed.
 
