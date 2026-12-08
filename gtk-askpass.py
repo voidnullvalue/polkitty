@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import stat
 import sys
@@ -249,6 +250,9 @@ def password_dialog(prompt, deadline, parent):
 
 
 def main():
+    def terminate(signum, frame):
+        raise SystemExit(1)
+    signal.signal(signal.SIGTERM, terminate)
     os.umask(0o077)
     directory = queue_dir()
     control = os.environ.get("POLKITTY_ASKPASS_REQUEST") != "1"
