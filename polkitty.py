@@ -329,7 +329,11 @@ def job_bootstrap(ssh, helper, host, env, cancelled=lambda: False):
     wrapper = "sh -c " + shlex.quote(inner)
     script = (
         "printf '%s\\n' " + shlex.quote(connect) + "; "
-        "if sudo -n -- sh -c : </dev/null >/dev/null 2>&1; then "
+        "if [ \"$(id -u)\" = 0 ]; then "
+        "printf '%s\\n' " + shlex.quote(no_pass) + "; exec " + wrapper + "; "
+        "elif ! command -v sudo >/dev/null 2>&1; then "
+        "echo 'polkitty: remote sudo is unavailable for this non-root account' >&2; exit 127; "
+        "elif sudo -n -- sh -c : </dev/null >/dev/null 2>&1; then "
         "printf '%s\\n' " + shlex.quote(no_pass) + "; exec sudo -n -- " + wrapper + "; "
         "else printf '%s\\n' " + shlex.quote(password) +
         "; exec sudo -S -p '' -- " + wrapper + "; fi"
